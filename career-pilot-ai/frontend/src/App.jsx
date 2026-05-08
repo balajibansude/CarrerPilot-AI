@@ -11,6 +11,7 @@ import ChatbotPage from './pages/ChatbotPage';
 import ScreenshotsPage from './pages/ScreenshotsPage';
 import TestPage from './pages/TestPage';
 import StudyMaterialPage from './pages/StudyMaterialPage';
+import InterviewPage from './pages/InterviewPage';
 
 // Protected route wrapper
 const ProtectedRoute = ({ children }) => {
@@ -45,6 +46,7 @@ function AppRoutes() {
         <Route path="/dashboard" element={<ProtectedRoute><DashboardPage /></ProtectedRoute>} />
         <Route path="/roadmap/:career" element={<RoadmapPage />} />
         <Route path="/chatbot" element={<ChatbotPage />} />
+        <Route path="/interview" element={<InterviewPage />} />
         <Route path="/screenshots" element={<ScreenshotsPage />} />
         <Route path="/test" element={<TestPage />} />
         <Route path="/study-material" element={<StudyMaterialPage />} />

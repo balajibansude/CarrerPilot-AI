@@ -1,104 +1,260 @@
+const crypto = require('crypto');
 const User = require('../models/User');
-const jwt = require('jsonwebtoken');
+const {
+  generateAccessToken,
+  generateRefreshToken,
+  verifyRefreshToken,
+  hashToken,
+  setAuthCookies,
+  clearAuthCookies
+} = require('../services/tokenService');
+const { AppError } = require('../middleware/errorHandler');
 
-// Generate JWT token
-const generateToken = (userId) => {
-  return jwt.sign({ id: userId }, process.env.JWT_SECRET, { expiresIn: '7d' });
+// ── Helper: issue both tokens, set cookies, return user payload ───────────────
+const issueTokensAndRespond = async (user, statusCode, req, res, message) => {
+  const accessToken  = generateAccessToken(user._id, user.role);
+  const refreshToken = generateRefreshToken(user._id);
+
+  // Store hashed refresh token in DB for rotation validation
+  user.refreshTokenHash = hashToken(refreshToken);
+  user.lastLoginAt      = new Date();
+  user.lastLoginIp      = req.ip;
+  await user.save({ validateBeforeSave: false });
+
+  // Set both tokens as httpOnly cookies
+  setAuthCookies(res, accessToken, refreshToken);
+
+  res.status(statusCode).json({
+    success: true,
+    message,
+    // Also return accessToken in body so frontend can use it immediately
+    // (cookie is the primary auth mechanism; body token is a convenience)
+    accessToken,
+    user: user.toPublicJSON()
+  });
 };
 
-// @desc    Register new user
-// @route   POST /api/auth/register
-const register = async (req, res) => {
+// ── POST /api/auth/register ───────────────────────────────────────────────────
+const register = async (req, res, next) => {
   try {
     const { name, email, password } = req.body;
 
-    // Validation
-    if (!name || !email || !password) {
-      return res.status(400).json({ success: false, message: 'Please provide all required fields' });
-    }
-
-    if (password.length < 6) {
-      return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
-    }
-
-    // Check if user already exists
     const existingUser = await User.findOne({ email });
     if (existingUser) {
-      return res.status(400).json({ success: false, message: 'User with this email already exists' });
+      return next(new AppError('An account with this email already exists.', 400));
     }
 
-    // Create user
     const user = await User.create({ name, email, password });
 
-    const token = generateToken(user._id);
-
-    res.status(201).json({
-      success: true,
-      message: 'Account created successfully!',
-      token,
-      user: {
-        id: user._id,
-        name: user.name,
-        email: user.email,
-        createdAt: user.createdAt
-      }
-    });
-  } catch (error) {
-    console.error('Register error:', error);
-    res.status(500).json({ success: false, message: 'Server error during registration' });
+    await issueTokensAndRespond(user, 201, req, res, 'Account created successfully!');
+  } catch (err) {
+    next(err);
   }
 };
 
-// @desc    Login user
-// @route   POST /api/auth/login
-const login = async (req, res) => {
+// ── POST /api/auth/login ──────────────────────────────────────────────────────
+const login = async (req, res, next) => {
   try {
     const { email, password } = req.body;
 
-    if (!email || !password) {
-      return res.status(400).json({ success: false, message: 'Please provide email and password' });
-    }
+    // Explicitly select password (excluded by default in schema)
+    const user = await User.findOne({ email }).select('+password +refreshTokenHash');
 
-    // Find user
-    const user = await User.findOne({ email });
     if (!user) {
-      return res.status(401).json({ success: false, message: 'Invalid email or password' });
+      return next(new AppError('Invalid email or password.', 401));
     }
 
-    // Check password
+    // Check account lock
+    if (user.isLocked()) {
+      const minutesLeft = Math.ceil((user.lockUntil - Date.now()) / 60000);
+      return next(new AppError(
+        `Account temporarily locked due to too many failed attempts. Try again in ${minutesLeft} minute(s).`,
+        423
+      ));
+    }
+
     const isMatch = await user.comparePassword(password);
     if (!isMatch) {
-      return res.status(401).json({ success: false, message: 'Invalid email or password' });
+      await user.incrementLoginAttempts();
+      return next(new AppError('Invalid email or password.', 401));
     }
 
-    const token = generateToken(user._id);
+    // Successful login — reset attempt counter
+    await user.resetLoginAttempts();
 
-    res.json({
-      success: true,
-      message: 'Login successful!',
-      token,
-      user: {
-        id: user._id,
-        name: user.name,
-        email: user.email,
-        createdAt: user.createdAt
-      }
-    });
-  } catch (error) {
-    console.error('Login error:', error);
-    res.status(500).json({ success: false, message: 'Server error during login' });
+    await issueTokensAndRespond(user, 200, req, res, 'Login successful!');
+  } catch (err) {
+    next(err);
   }
 };
 
-// @desc    Get current user profile
-// @route   GET /api/auth/me
-const getMe = async (req, res) => {
+// ── POST /api/auth/refresh ────────────────────────────────────────────────────
+// Rotate refresh token: validate old one, issue new pair
+const refreshTokens = async (req, res, next) => {
   try {
-    const user = await User.findById(req.user.id).select('-password');
-    res.json({ success: true, user });
-  } catch (error) {
-    res.status(500).json({ success: false, message: 'Server error' });
+    const incomingRefreshToken = req.cookies?.refreshToken;
+
+    if (!incomingRefreshToken) {
+      return next(new AppError('No refresh token provided.', 401));
+    }
+
+    // Verify JWT signature + expiry
+    let decoded;
+    try {
+      decoded = verifyRefreshToken(incomingRefreshToken);
+    } catch {
+      return next(new AppError('Invalid or expired refresh token. Please log in again.', 401));
+    }
+
+    if (decoded.type !== 'refresh') {
+      return next(new AppError('Invalid token type.', 401));
+    }
+
+    // Find user and compare hashed token (rotation check)
+    const user = await User.findById(decoded.id).select('+refreshTokenHash');
+    if (!user) {
+      return next(new AppError('User not found.', 401));
+    }
+
+    const incomingHash = hashToken(incomingRefreshToken);
+    if (user.refreshTokenHash !== incomingHash) {
+      // Token reuse detected — possible theft; invalidate all sessions
+      user.refreshTokenHash = undefined;
+      await user.save({ validateBeforeSave: false });
+      clearAuthCookies(res);
+      return next(new AppError('Refresh token reuse detected. Please log in again.', 401));
+    }
+
+    // Issue new token pair (rotation)
+    await issueTokensAndRespond(user, 200, req, res, 'Tokens refreshed successfully.');
+  } catch (err) {
+    next(err);
   }
 };
 
-module.exports = { register, login, getMe };
+// ── POST /api/auth/logout ─────────────────────────────────────────────────────
+const logout = async (req, res, next) => {
+  try {
+    // Invalidate stored refresh token in DB
+    if (req.user) {
+      await User.findByIdAndUpdate(req.user._id, {
+        $unset: { refreshTokenHash: 1 }
+      });
+    }
+
+    clearAuthCookies(res);
+
+    res.json({ success: true, message: 'Logged out successfully.' });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ── GET /api/auth/me ──────────────────────────────────────────────────────────
+const getMe = async (req, res, next) => {
+  try {
+    // req.user is already attached by protect middleware
+    res.json({ success: true, user: req.user.toPublicJSON() });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ── POST /api/auth/forgot-password ───────────────────────────────────────────
+const forgotPassword = async (req, res, next) => {
+  try {
+    const { email } = req.body;
+    const user = await User.findOne({ email });
+
+    // Always respond with success to prevent email enumeration
+    const genericMessage = 'If an account with that email exists, a password reset link has been sent.';
+
+    if (!user) {
+      return res.json({ success: true, message: genericMessage });
+    }
+
+    // Generate a secure random token
+    const resetToken = crypto.randomBytes(32).toString('hex');
+    user.passwordResetToken  = crypto.createHash('sha256').update(resetToken).digest('hex');
+    user.passwordResetExpiry = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+    await user.save({ validateBeforeSave: false });
+
+    // In production: send email with resetToken
+    // For now, return token in dev mode only
+    const responseData = { success: true, message: genericMessage };
+    if (process.env.NODE_ENV === 'development') {
+      responseData.resetToken = resetToken; // Only for testing
+    }
+
+    res.json(responseData);
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ── POST /api/auth/reset-password/:token ─────────────────────────────────────
+const resetPassword = async (req, res, next) => {
+  try {
+    const { token } = req.params;
+    const { password } = req.body;
+
+    // Hash the incoming token to compare with stored hash
+    const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
+
+    const user = await User.findOne({
+      passwordResetToken: hashedToken,
+      passwordResetExpiry: { $gt: Date.now() }
+    });
+
+    if (!user) {
+      return next(new AppError('Password reset token is invalid or has expired.', 400));
+    }
+
+    user.password            = password;
+    user.passwordResetToken  = undefined;
+    user.passwordResetExpiry = undefined;
+    user.refreshTokenHash    = undefined; // Invalidate all sessions
+    await user.save();
+
+    clearAuthCookies(res);
+
+    res.json({ success: true, message: 'Password reset successfully. Please log in with your new password.' });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ── PATCH /api/auth/change-password ──────────────────────────────────────────
+const changePassword = async (req, res, next) => {
+  try {
+    const { currentPassword, newPassword } = req.body;
+
+    const user = await User.findById(req.user._id).select('+password');
+    const isMatch = await user.comparePassword(currentPassword);
+
+    if (!isMatch) {
+      return next(new AppError('Current password is incorrect.', 400));
+    }
+
+    user.password         = newPassword;
+    user.refreshTokenHash = undefined; // Force re-login on all devices
+    await user.save();
+
+    clearAuthCookies(res);
+
+    res.json({ success: true, message: 'Password changed successfully. Please log in again.' });
+  } catch (err) {
+    next(err);
+  }
+};
+
+module.exports = {
+  register,
+  login,
+  refreshTokens,
+  logout,
+  getMe,
+  forgotPassword,
+  resetPassword,
+  changePassword
+};

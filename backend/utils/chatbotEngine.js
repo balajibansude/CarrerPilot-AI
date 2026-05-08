@@ -340,4 +340,4 @@ const getChatbotResponse = async (userMessage, conversationHistory = []) => {
   };
 };
 
-module.exports = { getChatbotResponse };
+module.exports = { getChatbotResponse, findRuleBasedResponse };

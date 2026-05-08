@@ -1,51 +1,72 @@
-const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const { verifyAccessToken } = require('../services/tokenService');
+const { AppError } = require('../middleware/errorHandler');
 
-// Protect routes - require authentication
+// ── Extract token from cookie OR Authorization header ─────────────────────────
+// Priority: httpOnly cookie > Bearer header (cookie is more secure)
+const extractToken = (req) => {
+  if (req.cookies?.accessToken) {
+    return req.cookies.accessToken;
+  }
+  if (req.headers.authorization?.startsWith('Bearer ')) {
+    return req.headers.authorization.split(' ')[1];
+  }
+  return null;
+};
+
+// ── protect — require valid access token ─────────────────────────────────────
 const protect = async (req, res, next) => {
-  let token;
-
-  if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
-    token = req.headers.authorization.split(' ')[1];
-  }
-
-  if (!token) {
-    return res.status(401).json({ success: false, message: 'Not authorized, no token provided' });
-  }
-
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    req.user = await User.findById(decoded.id).select('-password');
+    const token = extractToken(req);
 
-    if (!req.user) {
-      return res.status(401).json({ success: false, message: 'User not found' });
+    if (!token) {
+      return next(new AppError('Not authorized. Please log in.', 401));
     }
 
+    // Verify and decode
+    const decoded = verifyAccessToken(token);
+
+    if (decoded.type !== 'access') {
+      return next(new AppError('Invalid token type.', 401));
+    }
+
+    // Attach user to request (password excluded by schema select:false)
+    const user = await User.findById(decoded.id);
+    if (!user) {
+      return next(new AppError('User no longer exists.', 401));
+    }
+
+    req.user = user;
     next();
-  } catch (error) {
-    return res.status(401).json({ success: false, message: 'Not authorized, invalid token' });
+  } catch (err) {
+    // Let the global error handler format JWT errors
+    next(err);
   }
 };
 
-// Optional auth - attach user if token present but don't require it
+// ── optionalAuth — attach user if token present, continue either way ──────────
 const optionalAuth = async (req, res, next) => {
-  let token;
-
-  if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
-    token = req.headers.authorization.split(' ')[1];
-  }
-
-  if (token) {
-    try {
-      const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      req.user = await User.findById(decoded.id).select('-password');
-    } catch (error) {
-      // Token invalid, continue without user
-      req.user = null;
+  try {
+    const token = extractToken(req);
+    if (token) {
+      const decoded = verifyAccessToken(token);
+      if (decoded.type === 'access') {
+        req.user = await User.findById(decoded.id);
+      }
     }
+  } catch {
+    // Invalid/expired token — just continue without user
+    req.user = null;
   }
-
   next();
 };
 
-module.exports = { protect, optionalAuth };
+// ── restrictTo — role-based access control ────────────────────────────────────
+const restrictTo = (...roles) => (req, res, next) => {
+  if (!roles.includes(req.user?.role)) {
+    return next(new AppError('You do not have permission to perform this action.', 403));
+  }
+  next();
+};
+
+module.exports = { protect, optionalAuth, restrictTo };

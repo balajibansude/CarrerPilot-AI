@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { Rocket, Menu, X, User, LogOut, LayoutDashboard, MessageCircle, Map, ClipboardList, Brain, BookOpen } from 'lucide-react';
+import { Rocket, Menu, X, User, LogOut, LayoutDashboard, MessageCircle, Map, ClipboardList, Brain, BookOpen, Mic } from 'lucide-react';
 
 const Navbar = () => {
   const { user, logout } = useAuth();
@@ -19,16 +19,17 @@ const Navbar = () => {
   const isActive = (path) => location.pathname === path;
 
   const navLinks = user ? [
-    { to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { to: '/assessment', label: 'Assessment', icon: ClipboardList },
-    { to: '/test', label: 'Career Test', icon: Brain },
-    { to: '/study-material', label: 'Study Material', icon: BookOpen },
-    { to: '/chatbot', label: 'AI Chatbot', icon: MessageCircle },
+    { to: '/dashboard',     label: 'Dashboard',     icon: LayoutDashboard },
+    { to: '/assessment',    label: 'Assessment',     icon: ClipboardList },
+    { to: '/chatbot',       label: 'AI Chat',        icon: MessageCircle },
+    { to: '/interview',     label: 'Mock Interview', icon: Mic },
+    { to: '/test',          label: 'Career Test',    icon: Brain },
+    { to: '/study-material',label: 'Study',          icon: BookOpen },
   ] : [
-    { to: '/assessment', label: 'Try Assessment', icon: ClipboardList },
-    { to: '/test', label: 'Career Test', icon: Brain },
-    { to: '/study-material', label: 'Study Material', icon: BookOpen },
-    { to: '/chatbot', label: 'AI Chatbot', icon: MessageCircle },
+    { to: '/assessment',    label: 'Try Assessment', icon: ClipboardList },
+    { to: '/chatbot',       label: 'AI Chat',        icon: MessageCircle },
+    { to: '/interview',     label: 'Mock Interview', icon: Mic },
+    { to: '/test',          label: 'Career Test',    icon: Brain },
   ];
 
   return (
